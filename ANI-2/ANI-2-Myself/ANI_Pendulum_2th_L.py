@@ -1,0 +1,390 @@
+from codecs import replace_errors
+
+from ANI import N0, ANIBASE
+import torch
+import torch.nn as nn
+from abc import ABC, abstractmethod
+from pathlib import Path
+import numpy as np
+from torch.utils.data import DataLoader, TensorDataset, Dataset
+from tqdm import tqdm
+import matplotlib.pyplot as plt
+import time
+import torch.nn.functional as F
+
+from ANI_Pendulum_2th_L import plot_losses
+
+device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+torch.set_default_dtype(torch.float64)
+torch.manual_seed(123)
+np.random.seed(123)
+
+class A(N0):
+    def __init__(self):
+        super(A, self).__init__()
+
+    def F(self,u,mu,sigma):
+        x=sigma*u+mu
+        u0=x[...,0:1]
+        u1=x[...,1:2]
+
+        new_u0=u1/sigma[0]
+        new_u1=-9.80665*torch.sin(u0)/sigma[1]
+
+        return torch.cat([new_u0,new_u1],dim=-1)
+
+    def single_step(self, u: torch.Tensor, parameters=None, t=None, dt=None, mu=None, sigma=None) -> torch.Tensor:
+        # k1 = self.F(u, mu, sigma)
+        # k2 = self.F(u + dt / 2 * k1, mu, sigma)
+        # k3 = self.F(u + dt / 2 * k2, mu, sigma)
+        # k4 = self.F(u + dt * k3, mu, sigma)
+        # return u + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+        # https://www.researchgate.net/figure/The-Butcher-Tableau-for-the-RK6-Method_tbl3_318284280
+        k1 = dt * self.F(u, mu, sigma)
+        k2 = dt * self.F(u + 1 / 3 * k1, mu, sigma)
+        k3 = dt * self.F(u + 2 / 3 * k2, mu, sigma)
+        k4 = dt * self.F(u + 1 / 12 * k1 + 1 / 3 * k2 - 1 / 12 * k3, mu, sigma)
+        k5 = dt * self.F(u - 1 / 16 * k1 + 9 / 8 * k2 - 3 / 16 * k3 - 3 / 8 * k4, mu, sigma)
+        k6 = dt * self.F(u + 9 / 8 * k2 - 3 / 8 * k3 - 3 / 4 * k4 + 1 / 2 * k5, mu, sigma)
+        k7 = dt * self.F(u + 9 / 44 * k1 - 9 / 11 * k2 + 63 / 44 * k3 + 18 / 11 * k4 - 16 / 11 * k6, mu, sigma)
+        return u + 11 / 120 * k1 + 27 / 40 * k3 + 27 / 40 * k4 - 4 / 15 * k5 - 4 / 15 * k6 + 11 / 120 * k7
+
+
+class FiLM(nn.Module):
+    def __init__(self,time_dim=1,hidden_dim=128):
+        super().__init__()
+
+        self.mlp=nn.Sequential(
+            nn.Linear(time_dim, hidden_dim),
+            nn.GELU,
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU,
+            nn.Linear(hidden_dim, 2*hidden_dim),
+        )
+    def forword(self,h,t):
+        """
+        h: [B, hidden_dim]
+        t: [B, time_dim]
+        """
+        film_params=self.mlp(t)
+        gamma,beta=film_params.chunk(2, dim=-1)
+        return gamma*h+beta
+
+
+class FiLM_MLP(nn.Module):
+    def __init__(self, input_dim, output_dim, hidden_layers=6, hidden_dim=128):
+        super().__init__()
+        self.input_dim = input_dim
+        self.output_dim = output_dim
+        self.hidden_layers = hidden_layers
+        # self.instancenorm = nn.InstanceNorm1d(hidden_dim, affine=False)
+
+        self.in_layer = nn.Linear(input_dim - 1, hidden_dim)
+
+        self.film_layers = nn.ModuleList()
+        self.hidden_layers_list = nn.ModuleList()
+        self.norms = nn.ModuleList()
+
+        # 保存中间 hidden_dim 状态以确保最终输出维度正确
+        current_dim = hidden_dim
+
+        # 上升阶段
+        for _ in range(int((hidden_layers - 1) / 2)):
+            next_dim = current_dim * 2
+            self.hidden_layers_list.append(nn.Linear(current_dim, next_dim))
+            self.norms.append(nn.LayerNorm(next_dim))
+            self.film_layers.append(FiLM(time_dim=1, hidden_dim=next_dim))
+            current_dim = next_dim
+
+        # 下降阶段
+        for _ in range(int((hidden_layers - 1) / 2)):
+            next_dim = current_dim // 2
+            self.hidden_layers_list.append(nn.Linear(current_dim, next_dim))
+            self.norms.append(nn.LayerNorm(next_dim))
+            self.film_layers.append(FiLM(time_dim=1, hidden_dim=next_dim))
+            current_dim = next_dim
+
+        # 输出层结构分支
+        if hidden_layers % 2 == 0:
+            self.output_layer = nn.Linear(current_dim, output_dim)
+            self.final_fc1 = None
+            self.final_fc2 = None
+        else:
+            self.final_fc1 = nn.Linear(current_dim, current_dim // 2)
+            self.final_fc2 = nn.Linear(current_dim // 2, output_dim)
+            self.output_layer = None
+
+        # 参数初始化
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight)
+                nn.init.zeros_(m.bias)
+
+    def forward(self, x):
+        x_feat = x[:, :-1]
+        t = x[:, -1:].detach()
+
+        h = F.gelu(self.in_layer(x_feat))
+
+        for layer, norm, film in zip(self.hidden_layers_list, self.norms, self.film_layers):
+            h = layer(h)
+            h = film(h, t)
+            h = F.gelu(h)
+
+        if self.output_layer is not None:
+            return self.output_layer(h)
+        else:
+            h = F.gelu(self.final_fc1(h))
+            return self.final_fc2(h)
+
+class Pendulum(ANIBASE):
+    def __init__(
+            self,
+            N0_SCHEME: N0,
+            input_dim:int,
+            output_dim:int,
+            hidden_layers: int = 4,
+            hidden_dim:int=64
+    ):
+        super(Pendulum, self).__init__(N0_SCHEME, input_dim, output_dim, hidden_layers, hidden_dim)
+        self.mlp=nn.Sequential(
+            nn.Linear(3,10),
+            nn.GELU(),
+            nn.Linear(10,20),
+            nn.GELU(),
+            nn.Linear(20,20),
+            nn.GELU(),
+            nn.Linear(20,10),
+            nn.GELU(),
+            nn.Linear(10,2),
+        )
+
+    def modify_input(self,x):
+        x[...,0:1]=(x[...,0:1]-self.mu[0])/self.sigma[0]
+        x[...,1:2]=(x[...,1:2]-self.mu[1])/self.sigma[1]
+        return x
+
+    def modify_output(self,x):
+        x[...,0:1]=self.sigma[0]*x[...,0:1] + self.mu[0]
+        x[...,1:2]=self.sigma[1]*x[...,1:2] + self.mu[1]
+        return x
+
+    def SplitConditions(self,x:torch.Tensor):
+        return x[:,0:2],x[:,2:3]
+
+    def forward(self,x):
+        u,dts=self.SplitConditions(x)
+        u=self.NO_SCHEME.single_step(u,dt=dts/2.0,mu=self.mu,sigma=self.sigma)
+        u=u+dts*self.mlp(torch.cat([u,dts],dim=-1))
+        u=self.NO_SCHEME.single_step(u,dt=dts/2.0,mu=self.mu,sigma=self.sigma)
+        return u
+
+    def predict(self,x):
+        u,dts=self.SplitConditions(x)
+        u=self.modify_input(u)
+        u = self.NO_SCHEME.single_step(u, dt=dts / 2.0, mu=self.mu, sigma=self.sigma)
+        u=u+dts*self.mlp(torch.cat([u,dts],dim=-1))
+        u=u=self.NO_SCHEME.single_step(u,dt=dts/2.0,mu=self.mu,sigma=self.sigma)
+        u=self.modify_output(u)
+        return u
+
+class ODEPairDataset(Dataset):
+    def __init__(self,input_file,output_file,mu=None,sigma=None,limit=1000):
+        raw_inputs=np.load(input_file)[:limit,:]
+        raw_outputs=np.load(output_file)[:limit,:]
+
+        if mu is None or sigma is None:
+            x_min=raw_inputs[:,0].min()
+            x_max=raw_inputs[:,0].max()
+            y_min=raw_inputs[:,1].min()
+            y_max=raw_inputs[:,1].max()
+
+            mu=np.array([(x_min+y_min)/2.0,(y_min+y_max)/2.0])
+            sigma=np.array([(x_max-x_min)/2.0,(y_max-y_min)/2.0])
+
+        normalized_inputs=raw_inputs.copy()
+        normalized_inputs[:,0]=(raw_inputs[:,0]-mu[0])/sigma[0]
+        normalized_inputs[:,1]=(raw_inputs[:,1]-mu[1])/sigma[1]
+
+        normalized_outputs=raw_outputs.copy()
+        normalized_outputs[:,0]=(raw_outputs[:,0]-mu[0])/sigma[0]
+        normalized_outputs[:,1]=(raw_outputs[:,1]-mu[1])/sigma[1]
+
+        self.inputs=torch.from_numpy(normalized_inputs).to(device)
+        self.outputs=torch.from_numpy(normalized_outputs).to(device)
+
+        self.mu=torch.tensor(mu,dtype=torch.float64,device=device)
+        self.sigma=torch.tensor(sigma,dtype=torch.float64,device=device)
+
+    def __len__(self):
+        return self.inputs.shape[0]
+
+    def __getitem__(self, idx):
+        return self.inputs[idx], self.outputs[idx]
+
+def plot_losses(losses, losses_val):
+        plt.figure()
+        plt.plot(losses, label="Train")
+        plt.plot(losses_val, label="Validation")
+        plt.yscale('log')
+        plt.xlabel('Epoch')
+        plt.ylabel('Loss')
+        plt.legend()
+        # plt.show()
+        plt.savefig("loss_plot_small.png")
+        plt.close()
+
+def plot_trajectories(NN_traj, true_traj, title="Trajectories Comparison", i=0):
+        plt.figure()
+        plt.plot(NN_traj[:, 0], NN_traj[:, 1], label='NN Prediction', color='blue')
+        plt.plot(true_traj[:, 0], true_traj[:, 1], label='True Trajectory', color='orange', linestyle='--')
+        plt.xlabel('Theta (rad)')
+        plt.ylabel('Theta Dot (rad/s)')
+        plt.title(title)
+        plt.legend()
+        plt.grid()
+        # plt.show()
+        plt.savefig(f"trajectory_comparison_small_{i}.png")
+        plt.close()
+
+
+class RMSELoss(nn.Module):
+    def __init__(self,reduction='mean'):
+        super.mse=nn.MSELoss(reduction=reduction)
+
+    def forward(self,y_pred,y_true):
+        return torch.sqrt(self.mse(y_pred,y_true))
+
+if __name__=='__main__':
+    data_dir = Path(__file__).resolve().parent / "dataset"
+    train_dataset = ODEPairDataset(
+        data_dir / "train_inputs_var.npy",
+        data_dir / "train_outputs_var.npy",
+    )
+    mu, sigma = train_dataset.mu, train_dataset.sigma
+
+    val_dataset = ODEPairDataset(
+        data_dir / "val_inputs_var.npy",
+        data_dir / "val_outputs_var.npy",
+        mu=mu.cpu().numpy(),
+        sigma=sigma.cpu().numpy(),
+    )
+
+    train_loader=DataLoader(train_dataset,batch_size=16,shuffle=True)
+    val_loader=DataLoader(val_dataset,batch_size=16)
+
+    test_trajectories=np.load(data_dir / "test_trajectories_var.npy")
+
+    model=Pendulum(N0_SCHEME=A(),input_dim=3,output_dim=2,hidden_layers=4,hidden_dim=10).to(device)
+    model.get_mu_and_sigma(mu,sigma)
+
+    criterion=RMSELoss()
+    optimizer=torch.optim.Adam(model.parameters(),lr=1e-3)
+
+    epochs=3
+    Tmax=epochs
+    scheduler=torch.optim.lr_scheduler.CosineAnnealingLR(optimizer,Tmax,eta_min=1e-5)
+
+    best_val_loss=float('inf')
+
+    train_loss_lists=[]
+    val_loss_lists=[]
+
+    train_loss_file = open("train_loss.txt", "w")
+    val_loss_file = open("val_loss.txt", "w")
+
+    for epoch in range(epochs):
+        model.train()
+        train_loss=0
+
+        for inputs,targets in tqdm(train_loader,desc=f"Epoch {epoch+1}/{epochs}",leave=False):
+            optimizer.zero_grad()
+            preds=model(inputs)
+            loss=criterion(preds,targets)
+            loss.backward()
+            optimizer.step()
+            train_loss+=loss.item()*inputs.size(0)
+
+        train_loss/=len(train_loader.dataset)
+        train_loss_lists.append(train_loss)
+        train_loss_file.write(f"{train_loss:14f}\n")
+
+        model.eval()
+        val_loss=0
+        with torch.no_grad():
+            for inputs,targets in val_loader:
+                preds=model(inputs)
+                val_loss+=criterion(preds,targets).item()*inputs.size(0)
+
+        val_loss/=len(val_loader.dataset)
+
+        val_loss_lists.append(val_loss)
+        val_loss_file.write(f"{val_loss:14f}\n")
+
+        scheduler.step()
+
+        print(f"[Epoch {epoch + 1:03d}] Train Loss: {train_loss:.14f} | Val Loss: {val_loss:.14f}")
+
+        if val_loss < best_val_loss:
+            best_val_loss=val_loss
+            torch.save(model.state_dict(),"best_model_small.pth")
+            print("Saved best model!")
+
+    plot_losses(train_loss_lists,val_loss_lists)
+
+    model.load_state_dict(torch.load("best_model_small.pth", map_location=device, weights_only=True))
+    model.eval()
+
+    test_loss=0.0
+    abs_test_errors=np.zeros(test_trajectories[0].shape,dtype=np.float64)
+    rel_test_errors=np.zeros(test_trajectories[0].shape[0],dtype=np.float64)
+
+    with torch.no_grad():
+        j=0
+        for traj in test_trajectories:
+            u0=traj[0,:2]
+            dt=1e-1
+            u_lists=[u0]
+            for i in range(1,traj.shape[0]):
+                input_data = torch.tensor([u0[0], u0[1], dt], dtype=torch.float64).to(device).reshape(1, 3)
+                output = model.predict(input_data)
+                u0 = output[0]  # 更新 u0 为下一个时刻
+                u_lists.append(u0.cpu().numpy())
+            u_lists = np.array(u_lists)
+            if j <= 3:
+                plot_trajectories(u_lists, traj[:, :2], title=f"Trajectory Comparison for Test Trajectory {i}", i=j)
+            error = np.mean(np.square(u_lists - traj[:, :2]), axis=0)  # 计算均方误差
+            abs_test_errors += np.abs(u_lists - traj[:, :2])
+            rel_test_errors += np.linalg.norm(u_lists - traj[:, :2], axis=1) / np.linalg.norm(traj[:, :2], axis=1)
+            j+=1
+    test_loss /= len(test_trajectories)
+    abs_test_errors /= len(test_trajectories)
+    rel_test_errors /= len(test_trajectories)
+
+    train_loss_file.close()
+    val_loss_file.close()
+    np.savetxt("abs_test_errors_small.txt", abs_test_errors.reshape(-1, 2))
+    np.savetxt("rel_test_errors_small.txt", rel_test_errors)
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    start_time = time.perf_counter()
+    with torch.no_grad():
+        B, T, D = test_trajectories.shape
+        dt = 1e-1
+        # 初始化 u
+        u = test_trajectories[:, 0, :]  # [B, D]
+        # pred_trajs = [u]                     # list 保存所有时间步预测
+        u = torch.tensor(u, device=device, dtype=torch.float64)
+        for t in range(1, T):
+            # 拼接 dt
+            input_data = torch.cat([u, dt * torch.ones(B, 1, device=device, dtype=torch.float64)], dim=1)  # [B, D+1]
+            u = model.predict(input_data)  # [B, D]
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    end_time = time.perf_counter()
+    elapsed_time = end_time - start_time
+    with open("time.txt", "w") as f:
+        f.write(f"Total inference time: {elapsed_time:.6f} s\n")
